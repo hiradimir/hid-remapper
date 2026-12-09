@@ -605,6 +605,12 @@ void ble_hid_get_health(ble_hid_health_t* out) {
                             (dormant_retry ? 0x40 : 0));
 }
 
+// マウスのペーシング状態。【2026-12-04】切断時にリセットするため前方で宣言する
+static uint64_t last_mouse_pace_us = 0;
+static uint8_t last_mouse_buttons = 0;
+// 【2026-12-04】接続直後に st が短いとき、周期側の PARAM-REQ を即座に撃たせる
+static volatile bool param_req_force_now = false;
+
 static bool is_pairing_mode = false;
 static btstack_timer_source_t pairing_timeout_timer;
 static btstack_timer_source_t disconnect_timeout_timer;
@@ -876,6 +882,27 @@ static void conn_stabilize_timer_handler(btstack_timer_source_t *ts) {
             }
         } else if (ble_conn_latency > 0) {
             update_detected_os('M');
+        }
+
+        // 【2026-12-04】**接続直後に st が短ければ即 PARAM-REQ を撃つ**。
+        // Mac は接続時に ci=24 (30ms) / st=72 (720ms) を押し付けてくる
+        // (実測 12/04: 17 回)。720ms は取りこぼし 8〜9 回で切れるため、
+        // WiFi が荒れると rs=0x08 で落ちる。
+        //
+        // 実測では初期値 st=72 でも 0.8 秒後に PARAM ci=12 st=400 が付いており、
+        // 初期値そのものは問題ではない。問題は**切れるほうが先に来る**こと。
+        // 周期側の PARAM-REQ (5 秒間隔) を待つと間に合わないので、ここで
+        // 待ち時間をリセットして次の poll で即撃たせる。
+        // 【2026-12-08】st が短い接続は**切り直さず、要求を優先する**。
+        // (wake106 の即断は wake107 の 4 回諦めと競合したため撤去した)
+        // 周期側の PARAM-REQ は 5 秒間隔なので、待たずに 1 回撃たせる
+        // 【2026-12-09】st=200 (2 秒) は安全域なので撃たない (wake109 の判定を
+        // 揃えた)。st=72 など 1 秒未満のときだけ即要求する
+        if (ble_conn_timeout != 0 && ble_conn_timeout < 200) {
+            remote_log_eventf("BT PARAM-SHORT ci=%u st=%u -> request",
+                              (unsigned) ble_conn_interval,
+                              (unsigned) ble_conn_timeout);
+            param_req_force_now = true;
         }
 
         // 【2026-11-20】接続直後の無条件パラメータ要求を廃止した。
@@ -2296,6 +2323,16 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             zero_sent_waiting_ack = false;
             current_peer_addr[0] = '\0';
 
+            // 【2026-12-04】**切断時にキー押下状態を捨てる**。
+            // rs=0x08 (タイムアウト) や rs=0x15 で切れた瞬間にキーを押していると
+            // key-up を送れず、ホスト側は「押しっぱなし」と判断してキーリピートする。
+            // 実測: っっっっっ… の連打、Cmd+Tab の Tab 連打 (12/04 朝)。
+            // 再接続時に押下レポートがキューに残っていると、RELEASE-ALL を送った
+            // 直後にそれがリプレイされて同じ症状が再発する。両方捨てる
+            reset_output_queue();
+            last_mouse_pace_us = 0;
+            last_mouse_buttons = 0;
+
             resolving_list_loaded = gap_load_resolving_list_from_le_device_db() == ERROR_CODE_SUCCESS;
             // 切断完了時は広告を張り直す (接続中は enable が無視されるため)。
             // ただしユーザーが OFF を指示した切断 (pending_toggle_off) では張り直さない。
@@ -2956,17 +2993,45 @@ static void ble_hid_task_locked(void) {
         // timeout が 4 秒未満/不明」に広げた。latency が 0 でも supervision
         // timeout が短ければ同じように切れるため、latency だけを見ると
         // 要求が一度も出ない接続が生まれる (実測: スロット 2 は 0 回だった)
-        const bool param_needs_fix = (ble_conn_latency > 0) || (ble_conn_timeout < 400);
-        // st=400 未満は「切れやすい設定」= RESUME の封印より優先して直す
-        const bool param_dangerous = (ble_conn_timeout < 400);
+        //
+        // 【2026-12-09】**判定を st だけに絞り、閾値を 200 (2 秒) に下げた**。
+        // 12/09 12:17 の再起動直後から macOS が ci=6 lat=44 st=200 を押し付ける
+        // ようになり、こちらの st=400 要求を 0.13 秒後に必ず上書きし返すように
+        // なった (実測 13:29:08 PARAM-REQ -> 08.096 st=200 -> 12.539 st=400
+        // -> 12.678 st=200)。旧条件 (st<400 で危険) では毎回
+        // 「要求 4 回 -> PARAM-GIVEUP -> 切断」を 15〜19 秒周期で繰り返し、
+        // 1 回あたり 3.5 秒の切断窓ができていた (49 分で 27 回, rs=0x16 =
+        // 自分から切った)。この間 fl=0x1F (接続/暗号化/3 report ready) で
+        // rtt=8ms とリンク自体は健全だった。st=200 は十分に安全なので
+        // 「1 秒未満」だけを危険とみなす。latency>0 だけでは要求しない。
+        const bool param_needs_fix = (ble_conn_timeout < 200);
+        // st=100 (1 秒) 未満だけを「切れやすい設定」として優先的に直す
+        const bool param_dangerous = (ble_conn_timeout < 100);
         const bool resume_sealed =
             (!param_dangerous && last_resume_us != 0 &&
              (now_us - last_resume_us) < 60000000ULL);
         // 危険なときは 30 秒間隔を 5 秒に縮める (切れて繋がるを繰り返す間に出し切る)
         const uint64_t param_interval_us = param_dangerous ? 5000000ULL : 30000000ULL;
+        // 【2026-12-04】接続直後に st が短かった場合、周期を待たずに 1 回だけ撃つ
+        const bool param_forced = param_req_force_now;
+        param_req_force_now = false;
+        // 【2026-12-06】**要求が 4 回効かなければ切って出し直す**。
+        // Mac が ci=24 / st=72 を押し付け続けると、5 秒間隔で要求しても
+        // st=72 のまま変わらないことがある (実測 12/05 23:14: 4 回要求しても
+        // 更新されず、以降 n=6.. まで撃ち続けた)。要求を撃ち続けても HCI
+        // コマンドを消費するだけで、リンクは切れやすいまま。
+        // ここで切れば次の接続で st=400 が付く可能性がある
+        if (param_dangerous && param_req_count >= 4) {
+            remote_log_eventf("BT PARAM-GIVEUP n=%u st=%u -> reconnect",
+                              (unsigned) param_req_count,
+                              (unsigned) ble_conn_timeout);
+            param_req_count = 0;
+            gap_disconnect(con_handle);
+            return;
+        }
         if (BLE_PARAM_REQ_ENABLE && connected_now && param_needs_fix &&
             !resume_sealed &&
-            (now_us - last_param_req_us) >= param_interval_us) {
+            (param_forced || (now_us - last_param_req_us) >= param_interval_us)) {
             last_param_req_us = now_us;
             param_req_count++;
             uint16_t req_ci = (param_req_count == 1) ? 12 : 9;
@@ -3354,8 +3419,6 @@ void ble_led(bool value) {
 // 送信・トランスポートディスパッチおよびスロット切替ホットキー処理
 // =========================================================================
 
-static uint64_t last_mouse_pace_us = 0;
-static uint8_t last_mouse_buttons = 0;
 
 extern bool send_report(ble_send_report_fn_t do_send_report);
 
@@ -3651,6 +3714,34 @@ static bool hk_execute(void) {
         oled_show_toast(msg, 2500);
         remote_log_eventf("HOTKEY os set slot=%d os=%c", current_slot + 1, os_char);
         return true;
+    }
+
+    // wifi [on|off] : Wi-Fi リモートログの ON/OFF
+    // 引数なしは現在値を表示。off にすると Wi-Fi を降りて消費電流が下がる。
+    // モバイルバッテリー運用で低負荷カットを避けたいとき、逆に「ログを切ると
+    // 何 mA 減るか」を測りたいときに使う
+    if (strncmp(cmd, "wifi", 4) == 0) {
+        const char* arg = cmd + 4;
+        if (arg[0] == '\0') {
+            const bool on = remote_log_is_enabled();
+            oled_show_toast(on ? "WiFi log: ON" : "WiFi log: OFF", 2500);
+            remote_log_eventf("HOTKEY wifi show on=%d", on ? 1 : 0);
+            return true;
+        }
+        if (strcmp(arg, "on") == 0) {
+            remote_log_set_enabled(true);
+            oled_show_toast("WiFi log: ON", 2500);
+            return true;
+        }
+        if (strcmp(arg, "off") == 0) {
+            // 先にログを出してから止める (止めた後はイベントが届かない)
+            remote_log_eventf("HOTKEY wifi off");
+            remote_log_set_enabled(false);
+            oled_show_toast("WiFi log: OFF", 2500);
+            return true;
+        }
+        oled_show_toast("wifi | wifi on|off", 2000);
+        return false;
     }
 
     // bt / bt toggle : カレントスロットの電波 ON/OFF をトグル

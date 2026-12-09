@@ -3212,9 +3212,20 @@ patch(WT + '/firmware/src/ble_hid.cc', [
         // timeout が 4 秒未満/不明」に広げた。latency が 0 でも supervision
         // timeout が短ければ同じように切れるため、latency だけを見ると
         // 要求が一度も出ない接続が生まれる (実測: スロット 2 は 0 回だった)
-        const bool param_needs_fix = (ble_conn_latency > 0) || (ble_conn_timeout < 400);
-        // st=400 未満は「切れやすい設定」= RESUME の封印より優先して直す
-        const bool param_dangerous = (ble_conn_timeout < 400);
+        //
+        // 【2026-12-09】**判定を st だけに絞り、閾値を 200 (2 秒) に下げた**。
+        // 12/09 12:17 の再起動直後から macOS が ci=6 lat=44 st=200 を押し付ける
+        // ようになり、こちらの st=400 要求を 0.13 秒後に必ず上書きし返すように
+        // なった (実測 13:29:08 PARAM-REQ -> 08.096 st=200 -> 12.539 st=400
+        // -> 12.678 st=200)。旧条件 (st<400 で危険) では毎回
+        // 「要求 4 回 -> PARAM-GIVEUP -> 切断」を 15〜19 秒周期で繰り返し、
+        // 1 回あたり 3.5 秒の切断窓ができていた (49 分で 27 回, rs=0x16 =
+        // 自分から切った)。この間 fl=0x1F (接続/暗号化/3 report ready) で
+        // rtt=8ms とリンク自体は健全だった。st=200 は十分に安全なので
+        // 「1 秒未満」だけを危険とみなす。latency>0 だけでは要求しない。
+        const bool param_needs_fix = (ble_conn_timeout < 200);
+        // st=100 (1 秒) 未満だけを「切れやすい設定」として優先的に直す
+        const bool param_dangerous = (ble_conn_timeout < 100);
         const bool resume_sealed =
             (!param_dangerous && last_resume_us != 0 &&
              (now_us - last_resume_us) < 60000000ULL);
@@ -3273,6 +3284,266 @@ patch(WT + '/firmware/src/ble_hid.cc', [
             // バックオフ経路は slot_adv_block を false にしてから予約するので
             // 通常は既に解除済み。切替経路の取り消しと混ざっても詰まらないよう明示する
             slot_adv_block = false;"""),
+])
+
+
+# --- 2026-12-04 (wake105): 切断時にキー押下状態を捨てる ---
+# rs=0x08 (タイムアウト) や rs=0x15 で切れた瞬間にキーを押していると key-up を
+# 送れず、ホスト側が「押しっぱなし」と判断してキーリピートする。
+# 実測 (12/04 朝): 「っっっっ…」の連打、Cmd+Tab の Tab 連打。
+# さらに再接続時に押下レポートがキューに残っていて、RELEASE-ALL 直後に
+# それがリプレイされて同じ症状が再発していた。キューとマウス状態を捨てる。
+patch(WT + '/firmware/src/ble_hid.cc', [
+    ("""static uint64_t last_mouse_pace_us = 0;
+static uint8_t last_mouse_buttons = 0;
+""", ""),
+    ("""static bool is_pairing_mode = false;
+static btstack_timer_source_t pairing_timeout_timer;""",
+     """// マウスのペーシング状態。【2026-12-04】切断時にリセットするため前方で宣言する
+static uint64_t last_mouse_pace_us = 0;
+static uint8_t last_mouse_buttons = 0;
+
+static bool is_pairing_mode = false;
+static btstack_timer_source_t pairing_timeout_timer;"""),
+    ("""            current_peer_addr[0] = '\\0';
+
+            proact_pending_us = 0; // 切断完了 = チップは生きている (PROACT 監視を解除)""",
+     """            current_peer_addr[0] = '\\0';
+
+            // 【2026-12-04】**切断時にキー押下状態を捨てる**。
+            // rs=0x08 (タイムアウト) や rs=0x15 で切れた瞬間にキーを押していると
+            // key-up を送れず、ホスト側は「押しっぱなし」と判断してキーリピートする。
+            // 実測: っっっっっ… の連打、Cmd+Tab の Tab 連打 (12/04 朝)。
+            // 再接続時に押下レポートがキューに残っていると、RELEASE-ALL を送った
+            // 直後にそれがリプレイされて同じ症状が再発する。両方捨てる
+            reset_output_queue();
+            last_mouse_pace_us = 0;
+            last_mouse_buttons = 0;
+
+            proact_pending_us = 0; // 切断完了 = チップは生きている (PROACT 監視を解除)"""),
+])
+
+
+# --- 2026-12-04 / 12-08 (wake106, wake109 で修正): st が短い接続の扱い ---
+# Mac は接続時に ci=24 (30ms) / st=72 (720ms) を押し付けてくることがある
+# (実測 12/04 に 17 回)。720ms は取りこぼし 8〜9 回で切れるため、WiFi が
+# 荒れると rs=0x08 で落ちる。
+#
+# 【2026-12-08 修正】当初は「st が短ければ即切断して出し直す」(wake106) を
+# 入れたが、これは wake107 の「要求 4 回で諦める」と競合した。接続のたびに
+# param_req_count が 0 に戻るため 4 回に届かず、PARAM-GIVEUP が一度も発動せず、
+# 2 秒ごとに切り直しては st=72 で繋がるループになった (実測 12/08 20:31:
+# PARAM-SHORT 3 回 -> 広告停止。BT が復帰しない)。
+#
+# 即断を外し、要求を優先する。短くても繋いだまま 4 回要求し、それでも
+# 直らなければ wake107 が切って出し直す。繋がったまま要求するので、
+# 最悪でも「切れやすいが使える」状態に留まる。
+patch(WT + '/firmware/src/ble_hid.cc', [
+    ("""        // 【2026-11-20】接続直後の無条件パラメータ要求を廃止した。""",
+     """        // 【2026-12-08】st が短い接続は**切り直さず、要求を優先する**。
+        // (wake106 の即断は wake107 の 4 回諦めと競合したため撤去した)
+        // 周期側の PARAM-REQ は 5 秒間隔なので、待たずに 1 回撃たせる
+        // 【2026-12-09】st=200 (2 秒) は安全域なので撃たない (wake109 の判定を
+        // 揃えた)。st=72 など 1 秒未満のときだけ即要求する
+        if (ble_conn_timeout != 0 && ble_conn_timeout < 200) {
+            remote_log_eventf("BT PARAM-SHORT ci=%u st=%u -> request",
+                              (unsigned) ble_conn_interval,
+                              (unsigned) ble_conn_timeout);
+            param_req_force_now = true;
+        }
+
+        // 【2026-11-20】接続直後の無条件パラメータ要求を廃止した。"""),
+    ("""static bool is_pairing_mode = false;""",
+     """static volatile bool param_req_force_now = false;
+static bool is_pairing_mode = false;"""),
+    ("""        const uint64_t param_interval_us = param_dangerous ? 5000000ULL : 30000000ULL;
+        if (BLE_PARAM_REQ_ENABLE && connected_now && param_needs_fix &&
+            !resume_sealed &&
+            (now_us - last_param_req_us) >= param_interval_us) {""",
+     """        const uint64_t param_interval_us = param_dangerous ? 5000000ULL : 30000000ULL;
+        // 【2026-12-04】接続直後に st が短かった場合、周期を待たずに 1 回だけ撃つ
+        const bool param_forced = param_req_force_now;
+        param_req_force_now = false;
+        if (BLE_PARAM_REQ_ENABLE && connected_now && param_needs_fix &&
+            !resume_sealed &&
+            (param_forced || (now_us - last_param_req_us) >= param_interval_us)) {"""),
+])
+
+
+# --- 2026-12-06 (wake107): PARAM-REQ が効かない相手は切って出し直す ---
+# Mac が ci=24 / st=72 を押し付け続けると、5 秒間隔で要求しても st=72 の
+# まま変わらないことがある。実測 12/05 23:59〜00:02 では PARAM-REQ が
+# n=66 まで撃たれ、その間 ok が 174576 のまま 46 分間まったく送信できず
+# (tx=2760192ms)、BLE STALL を 596 回出し続けた。
+# HCI コマンドを消費するだけでリンクは切れやすいままなので、
+# 4 回効かなければ切って出し直す。次の接続で st=400 が付く可能性がある。
+patch(WT + '/firmware/src/ble_hid.cc', [
+    ("""        // 【2026-12-04】接続直後に st が短かった場合、周期を待たずに 1 回だけ撃つ
+        const bool param_forced = param_req_force_now;
+        param_req_force_now = false;
+        if (BLE_PARAM_REQ_ENABLE && connected_now && param_needs_fix &&
+            !resume_sealed &&
+            (param_forced || (now_us - last_param_req_us) >= param_interval_us)) {""",
+     """        // 【2026-12-04】接続直後に st が短かった場合、周期を待たずに 1 回だけ撃つ
+        const bool param_forced = param_req_force_now;
+        param_req_force_now = false;
+        // 【2026-12-06】**要求が 4 回効かなければ切って出し直す**。
+        // Mac が ci=24 / st=72 を押し付け続けると、5 秒間隔で要求しても
+        // st=72 のまま変わらないことがある (実測 12/05 23:14: 4 回要求しても
+        // 更新されず、以降 n=6.. まで撃ち続けた)。
+        // さらに 12/05 23:59〜00:02 では n=66 まで撃たれ、その間 ok が
+        // 174576 のまま 46 分間まったく送信できず BLE STALL を 596 回出した。
+        // 要求を撃ち続けても HCI コマンドを消費するだけでリンクは切れやすいまま。
+        // ここで切れば次の接続で st=400 が付く可能性がある
+        if (param_dangerous && param_req_count >= 4) {
+            remote_log_eventf("BT PARAM-GIVEUP n=%u st=%u -> reconnect",
+                              (unsigned) param_req_count,
+                              (unsigned) ble_conn_timeout);
+            param_req_count = 0;
+            gap_disconnect(con_handle);
+            return;
+        }
+        if (BLE_PARAM_REQ_ENABLE && connected_now && param_needs_fix &&
+            !resume_sealed &&
+            (param_forced || (now_us - last_param_req_us) >= param_interval_us)) {"""),
+])
+
+
+# --- 2026-12-06 (wake108): `wifi on|off` で Wi-Fi ログを実行時に止める ---
+# モバイルバッテリー運用で「ログを切ると何 mA 減るか」を測るため、
+# また低負荷カットを避けたいときに Wi-Fi を降りられるようにする。
+# off では wifi_task が何もしないので Wi-Fi は沈黙する (リングバッファは溜まる)。
+patch(WT + '/firmware/src/remote_log.cc', [
+    ("""enum {
+    WIFI_IDLE,       // 設定なし or 初期化待ち
+    WIFI_CONNECTING, // 接続試行中
+    WIFI_JOINED,     // IP 取得済み・UDP 送信可能
+};""",
+     """enum {
+    WIFI_IDLE,       // 設定なし or 初期化待ち
+    WIFI_CONNECTING, // 接続試行中
+    WIFI_JOINED,     // IP 取得済み・UDP 送信可能
+    // 【2026-12-06】ユーザーが `wifi off` で明示的に止めた状態。
+    // 消費電流を測るため、またバッテリー運用でログを切りたいとき用。
+    // IDLE と違い、自動で再接続しない (resume するまで完全停止)
+    WIFI_USER_OFF,
+};"""),
+    ("""        case WIFI_IDLE: return "IDLE";
+        case WIFI_CONNECTING: return "CONN";
+        case WIFI_JOINED: return "JOIN";""",
+     """        case WIFI_IDLE: return "IDLE";
+        case WIFI_CONNECTING: return "CONN";
+        case WIFI_JOINED: return "JOIN";
+        case WIFI_USER_OFF: return "OFF";"""),
+    ("""    if (RLOG_WIFI_SSID[0] == '\\0') {
+        return; // 設定なし → 完全惰性
+    }""",
+     """    if (RLOG_WIFI_SSID[0] == '\\0') {
+        return; // 設定なし → 完全惰性
+    }
+
+    // 【2026-12-06】ユーザーが `wifi off` で止めている間は何もしない。
+    // リングバッファは溜まり続けるが、送信しないので Wi-Fi は沈黙する
+    if (wifi_state == WIFI_USER_OFF) {
+        return;
+    }"""),
+    ("""void remote_log_task(void) {""",
+     """// 【2026-12-06】ユーザーによる Wi-Fi ログの ON/OFF。
+// `wifi off` で止めると Wi-Fi を降りて消費電流が下がる (モバイルバッテリー運用で
+// 低負荷カットを避けたいとき、逆に電流を測りたいときに使う)。
+// `wifi on` で再接続する。戻り値は操作後の有効状態
+bool remote_log_set_enabled(bool enable) {
+    if (enable) {
+        if (wifi_state == WIFI_USER_OFF) {
+            udp_close_cleanup();
+            wifi_state = WIFI_IDLE;
+            next_connect_attempt_us = time_us_64(); // すぐ再接続
+            oled_set_wifi_state(".");
+            remote_log_eventf("WIFI USER-ON");
+        }
+        return true;
+    }
+    // OFF: まだ IDLE でも USER_OFF にする (以後 wifi_task が何もしない)
+    if (wifi_state != WIFI_USER_OFF) {
+        remote_log_eventf("WIFI USER-OFF");
+        if (wifi_state != WIFI_IDLE) {
+            cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+            udp_close_cleanup();
+        }
+        wifi_state = WIFI_USER_OFF;
+        oled_set_wifi_state("-");
+    }
+    return false;
+}
+
+bool remote_log_is_enabled(void) {
+    return wifi_state != WIFI_USER_OFF;
+}
+
+void remote_log_task(void) {"""),
+])
+
+patch(WT + '/firmware/src/remote_log.h', [
+    ("""#include <stdint.h>
+
+#ifndef ENABLE_REMOTE_LOG""",
+     """#include <stdint.h>
+#include <stdbool.h> // 【2026-12-06】remote_log_set_enabled の戻り値用
+
+#ifndef ENABLE_REMOTE_LOG"""),
+    ("""uint32_t remote_log_tx_age_ms(void);
+int remote_log_last_rssi(void);
+uint32_t remote_log_heap_used(void);
+int remote_log_chip_temp_c(void);""",
+     """uint32_t remote_log_tx_age_ms(void);
+int remote_log_last_rssi(void);
+uint32_t remote_log_heap_used(void);
+int remote_log_chip_temp_c(void);
+// 【2026-12-06】Wi-Fi ログの ON/OFF (ホットキー `wifi on|off` から呼ぶ)。
+// off で Wi-Fi を降りて消費電流が下がる。リングバッファは溜まるが送らない。
+// 戻り値は操作後の有効状態
+bool remote_log_set_enabled(bool enable);
+bool remote_log_is_enabled(void);"""),
+    ("""static inline int remote_log_chip_temp_c(void) { return 0; }
+#endif""",
+     """static inline int remote_log_chip_temp_c(void) { return 0; }
+// 【2026-12-06】Wi-Fi ログの ON/OFF (ENABLE_REMOTE_LOG=0 では常に「無効」)
+static inline bool remote_log_set_enabled(bool enable) { (void)enable; return false; }
+static inline bool remote_log_is_enabled(void) { return false; }
+#endif"""),
+])
+
+patch(WT + '/firmware/src/ble_hid.cc', [
+    ("""    // bt / bt toggle : カレントスロットの電波 ON/OFF をトグル""",
+     """    // wifi [on|off] : Wi-Fi リモートログの ON/OFF
+    // 引数なしは現在値を表示。off にすると Wi-Fi を降りて消費電流が下がる。
+    // モバイルバッテリー運用で低負荷カットを避けたいとき、逆に「ログを切ると
+    // 何 mA 減るか」を測りたいときに使う
+    if (strncmp(cmd, "wifi", 4) == 0) {
+        const char* arg = cmd + 4;
+        if (arg[0] == '\\0') {
+            const bool on = remote_log_is_enabled();
+            oled_show_toast(on ? "WiFi log: ON" : "WiFi log: OFF", 2500);
+            remote_log_eventf("HOTKEY wifi show on=%d", on ? 1 : 0);
+            return true;
+        }
+        if (strcmp(arg, "on") == 0) {
+            remote_log_set_enabled(true);
+            oled_show_toast("WiFi log: ON", 2500);
+            return true;
+        }
+        if (strcmp(arg, "off") == 0) {
+            // 先にログを出してから止める (止めた後はイベントが届かない)
+            remote_log_eventf("HOTKEY wifi off");
+            remote_log_set_enabled(false);
+            oled_show_toast("WiFi log: OFF", 2500);
+            return true;
+        }
+        oled_show_toast("wifi | wifi on|off", 2000);
+        return false;
+    }
+
+    // bt / bt toggle : カレントスロットの電波 ON/OFF をトグル"""),
 ])
 
 
@@ -3386,6 +3657,17 @@ REQUIRED_MARKERS = [
     ('firmware/src/ble_hid.cc', 'RADIO-OFF-REJECT'),
     # 2026-11-27 (wake104): バックオフ予約タイマの取り消し
     ('firmware/src/ble_hid.cc', 'バックオフの予約タイマを取り消す'),
+    # 2026-12-04 (wake105): 切断時のキー状態破棄
+    ('firmware/src/ble_hid.cc', '切断時にキー押下状態を捨てる'),
+    # 2026-12-08 (wake109): st が短い接続は要求を優先 (即断を撤去)
+    ('firmware/src/ble_hid.cc', 'BT PARAM-SHORT'),
+    ('firmware/src/ble_hid.cc', 'param_req_force_now'),
+    # 2026-12-06 (wake107): PARAM-REQ の諦め
+    ('firmware/src/ble_hid.cc', 'BT PARAM-GIVEUP'),
+    # 2026-12-06 (wake108): wifi on|off
+    ('firmware/src/remote_log.cc', 'WIFI_USER_OFF'),
+    ('firmware/src/remote_log.cc', 'WIFI USER-OFF'),
+    ('firmware/src/ble_hid.cc', 'HOTKEY wifi off'),
 ]
 for _rel, _needle in REQUIRED_MARKERS:
     _txt = open(WT + '/' + _rel).read()

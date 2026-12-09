@@ -15,6 +15,7 @@
 #define REMOTE_LOG_H
 
 #include <stdint.h>
+#include <stdbool.h> // 【2026-12-06】remote_log_set_enabled の戻り値用
 
 #ifndef ENABLE_REMOTE_LOG
 #define ENABLE_REMOTE_LOG 0
@@ -38,6 +39,11 @@ uint32_t remote_log_tx_age_ms(void);
 int remote_log_last_rssi(void);
 uint32_t remote_log_heap_used(void);
 int remote_log_chip_temp_c(void);
+// 【2026-12-06】Wi-Fi ログの ON/OFF (ホットキー `wifi on|off` から呼ぶ)。
+// off で Wi-Fi を降りて消費電流が下がる。リングバッファは溜まるが送らない。
+// 戻り値は操作後の有効状態
+bool remote_log_set_enabled(bool enable);
+bool remote_log_is_enabled(void);
 
 #else
 // インラインスタブ (ENABLE_REMOTE_LOG=0 でもビルドが通る形を維持)
@@ -51,6 +57,9 @@ static inline uint32_t remote_log_tx_age_ms(void) { return 0xFFFFFFFFu; }
 static inline int remote_log_last_rssi(void) { return -127; }
 static inline uint32_t remote_log_heap_used(void) { return 0; }
 static inline int remote_log_chip_temp_c(void) { return 0; }
+// 【2026-12-06】Wi-Fi ログの ON/OFF (ENABLE_REMOTE_LOG=0 では常に「無効」)
+static inline bool remote_log_set_enabled(bool enable) { (void)enable; return false; }
+static inline bool remote_log_is_enabled(void) { return false; }
 #endif
 
 #endif // REMOTE_LOG_H

@@ -143,6 +143,10 @@ enum {
     WIFI_IDLE,       // 設定なし or 初期化待ち
     WIFI_CONNECTING, // 接続試行中
     WIFI_JOINED,     // IP 取得済み・UDP 送信可能
+    // 【2026-12-06】ユーザーが `wifi off` で明示的に止めた状態。
+    // 消費電流を測るため、またバッテリー運用でログを切りたいとき用。
+    // IDLE と違い、自動で再接続しない (resume するまで完全停止)
+    WIFI_USER_OFF,
 };
 
 enum {
@@ -637,6 +641,7 @@ static const char *wifi_state_name(int s) {
         case WIFI_IDLE: return "IDLE";
         case WIFI_CONNECTING: return "CONN";
         case WIFI_JOINED: return "JOIN";
+        case WIFI_USER_OFF: return "OFF";
         default: return "?";
     }
 }
@@ -739,6 +744,12 @@ static void apply_static_addr(void) {
 static void wifi_task(uint64_t now_us) {
     if (RLOG_WIFI_SSID[0] == '\0') {
         return; // 設定なし → 完全惰性
+    }
+
+    // 【2026-12-06】ユーザーが `wifi off` で止めている間は何もしない。
+    // リングバッファは溜まり続けるが、送信しないので Wi-Fi は沈黙する
+    if (wifi_state == WIFI_USER_OFF) {
+        return;
     }
 
     // ペアリング中は Wi-Fi を一時停止する (BL-45)。
@@ -1165,6 +1176,38 @@ static void ble_health_task(uint64_t now_us) {
                               (unsigned) usb_susp);
         }
     }
+}
+
+// 【2026-12-06】ユーザーによる Wi-Fi ログの ON/OFF。
+// `wifi off` で止めると Wi-Fi を降りて消費電流が下がる (モバイルバッテリー運用で
+// 低負荷カットを避けたいとき、逆に電流を測りたいときに使う)。
+// `wifi on` で再接続する。戻り値は操作後の有効状態
+bool remote_log_set_enabled(bool enable) {
+    if (enable) {
+        if (wifi_state == WIFI_USER_OFF) {
+            udp_close_cleanup();
+            wifi_state = WIFI_IDLE;
+            next_connect_attempt_us = time_us_64(); // すぐ再接続
+            oled_set_wifi_state(".");
+            remote_log_eventf("WIFI USER-ON");
+        }
+        return true;
+    }
+    // OFF: まだ IDLE でも USER_OFF にする (以後 wifi_task が何もしない)
+    if (wifi_state != WIFI_USER_OFF) {
+        remote_log_eventf("WIFI USER-OFF");
+        if (wifi_state != WIFI_IDLE) {
+            cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+            udp_close_cleanup();
+        }
+        wifi_state = WIFI_USER_OFF;
+        oled_set_wifi_state("-");
+    }
+    return false;
+}
+
+bool remote_log_is_enabled(void) {
+    return wifi_state != WIFI_USER_OFF;
 }
 
 void remote_log_task(void) {
